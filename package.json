@@ -1,0 +1,21 @@
+{
+  "name": "ishum-mcp",
+  "version": "1.0.0",
+  "description": "Read a temporarily shared Ishum fix brief over MCP",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/coldkernel/ishum-mcp.git"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "jsonc-parser": "3.3.1",
+    "smol-toml": "1.9.1"
+  }
+}
