@@ -1,7 +1,7 @@
 {
   "name": "ishum-mcp",
-  "version": "1.0.0",
-  "description": "Read a temporarily shared Ishum fix brief over MCP",
+  "version": "1.1.0",
+  "description": "Read a temporarily shared Ishum fix brief and return an advisory review over MCP",
   "license": "MIT",
   "repository": {
     "type": "git",

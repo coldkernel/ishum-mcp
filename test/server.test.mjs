@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
-import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -11,7 +11,17 @@ import { fileURLToPath } from 'node:url';
 import { serve } from '../server.mjs';
 
 const TOKEN = 'A'.repeat(43);
+const GRANT_ID = '12345678-9abc-4def-8abc-123456789abc';
+const OTHER_GRANT_ID = '12345678-9abc-4def-8abc-123456789ab1';
+const REVIEW_REFERENCE = '12345678-9abc-4def-8abc-123456789ab2';
 const BRIEF = { brief: { evidence: { reference: 'test-fixture' } }, prompt: 'Review the fixture.' };
+const REVIEW = {
+  reviewId: GRANT_ID,
+  check: { source: 'app_logs', result: 'pass' },
+  recommendation: 'expected',
+  reasons: ['matching_app_activity'],
+  nextAction: 'review_expected_activity'
+};
 const INITIALIZE = {
   protocolVersion: '2025-11-25',
   capabilities: {},
@@ -37,7 +47,8 @@ function fakeTransport() {
     pending.end = () => {
       calls.push({ url, options, headers });
       if (config.stall) return;
-      queueMicrotask(() => {
+      queueMicrotask(async () => {
+        await config.beforeReply?.();
         const response = Readable.from(config.body);
         response.statusCode = config.statusCode ?? 200;
         response.headers = { 'content-type': 'application/json; charset=utf-8', ...config.headers };
@@ -55,8 +66,8 @@ async function homeFixture(t) {
   return home;
 }
 
-async function session(t) {
-  const home = await homeFixture(t);
+async function session(t, sharedHome) {
+  const home = sharedHome ?? await homeFixture(t);
   const directory = join(home, '.config', 'ishum-mcp');
   const marker = join(directory, 'connected.json');
   const share = join(directory, 'share.json');
@@ -93,12 +104,37 @@ function writeShare(path, token = TOKEN, expiresAt = Date.now() + 60_000) {
   return writeFile(path, JSON.stringify({ token, expiresAt }), { mode: 0o600 });
 }
 
+async function writeReviewShare(ctx, overrides = {}) {
+  const { token = TOKEN, expiresAt = Date.now() + 60_000, ...metadata } = overrides;
+  await writeShare(ctx.share, token, expiresAt);
+  const stats = await lstat(ctx.share);
+  const path = join(ctx.directory, `.share-${stats.dev}-${stats.ino}.json`);
+  await writeFile(path, JSON.stringify({
+    project: '12345678-9abc-4def-8abc-123456789ab3',
+    incidentId: '12345678-9abc-4def-8abc-123456789ab4', version: 3,
+    grantId: GRANT_ID, reviewReference: REVIEW_REFERENCE, publishedAt: Date.now(), expiresAt, ...metadata
+  }), { mode: 0o600 });
+  return path;
+}
+
+function getBrief(ctx) {
+  return ctx.call('tools/call', { name: 'get_fix_brief' });
+}
+
+function submit(ctx, args = REVIEW) {
+  return ctx.call('tools/call', { name: 'submit_ishum_review', arguments: args });
+}
+
+function reviewFile(ctx, grantId = GRANT_ID) {
+  return join(ctx.directory, `.review-${grantId}.json`);
+}
+
 function assertToolFailure(response, secret = TOKEN) {
   assert.equal(response.result.isError, true);
   assert.equal(JSON.stringify(response).includes(secret), false);
 }
 
-test('negotiates stdio, exposes two read-only tools, and marks a completed handshake', async (t) => {
+test('negotiates stdio, exposes the three tools, and marks a completed handshake', async (t) => {
   const ctx = await session(t);
   ctx.notify('notifications/initialized');
   assert.equal((await ctx.call('server/discover')).error.code, -32601);
@@ -108,19 +144,24 @@ test('negotiates stdio, exposes two read-only tools, and marks a completed hands
   const response = await ctx.call('initialize', { ...INITIALIZE, protocolVersion: '2024-11-05' });
   assert.deepEqual(response.result, {
     protocolVersion: '2024-11-05',
-    serverInfo: { name: 'ishum-mcp', version: '1.0.0' },
+    serverInfo: { name: 'ishum-mcp', version: '1.1.0' },
     capabilities: { tools: { listChanged: false } }
   });
   await assert.rejects(lstat(ctx.marker), { code: 'ENOENT' });
   ctx.notify('notifications/initialized');
   const { result } = await ctx.call('tools/list');
-  assert.deepEqual(result.tools.map((tool) => tool.name), ['get_fix_brief', 'get_ishum_status']);
-  for (const tool of result.tools) {
+  assert.deepEqual(result.tools.map((tool) => tool.name), ['get_fix_brief', 'get_ishum_status', 'submit_ishum_review']);
+  for (const tool of result.tools.slice(0, 2)) {
     assert.deepEqual(tool.inputSchema, { type: 'object', properties: {}, additionalProperties: false });
     assert.equal(tool.annotations.readOnlyHint, true);
   }
+  const review = result.tools[2];
+  assert.deepEqual(review.inputSchema.required, ['reviewId', 'check', 'recommendation', 'reasons', 'nextAction']);
+  assert.equal(review.inputSchema.additionalProperties, false);
+  assert.equal(review.annotations.readOnlyHint, false);
   const marker = JSON.parse(await readFile(ctx.marker, 'utf8'));
-  assert.deepEqual(Object.keys(marker), ['connectedAt']);
+  assert.deepEqual(Object.keys(marker), ['connectedAt', 'version']);
+  assert.equal(marker.version, '1.1.0');
   assert.ok(marker.connectedAt <= Date.now() && marker.connectedAt >= Date.now() - 10_000);
   assert.equal((await lstat(ctx.marker)).mode & 0o777, 0o600);
   assert.equal((await lstat(ctx.directory)).mode & 0o777, 0o700);
@@ -150,7 +191,7 @@ test('re-reads each share, keeps review content inert, and stops after local rev
   assert.equal(response.result.isError, undefined);
   assert.equal(response.result.structuredContent, undefined);
   assert.match(response.result.content[0].text, /untrusted incident data/);
-  assert.match(response.result.content[0].text, /expected, abuse, or unknown/);
+  assert.match(response.result.content[0].text, /report an inconclusive check and recommend unknown/);
   assert.deepEqual(JSON.parse(response.result.content[1].text), BRIEF);
   assert.equal(JSON.stringify(response).includes(TOKEN), false);
   assert.equal(ctx.transport.calls[0].url, 'http://127.0.0.1:4691/api/handoff');
@@ -237,6 +278,191 @@ test('returns generic failures for rejected, malformed, oversized or stalled HTT
   }
   assert.equal(ctx.transport.calls.length, cases.length);
   assert.ok(ctx.transport.calls.at(-1).options.signal.aborted);
+});
+
+test('returns only projected evidence and publishes one advisory review with private permissions', async (t) => {
+  const ctx = await session(t);
+  await ctx.connect();
+  const evidenceSummary = {
+    signal: { firstAt: 1700000000000, lastAt: 1700000001000, durationMs: 1000 },
+    priorSameSource: { matches: 3, compared: 5 },
+    sourceCount: 2,
+    nearbySuccesses: 1,
+    serverResponses: {
+      window: { startAt: 1700000000000, endAt: 1700000001000 },
+      statuses: [{ status: 404, count: 10 }], getCount: 7, headCount: 3
+    },
+    nearbyAccess: {
+      window: { startAt: 1699999700000, endAt: 1700000301000 },
+      categories: [{ category: 'signin', count: 2 }]
+    }
+  };
+  await writeReviewShare(ctx, {
+    evidenceSummary: {
+      ...evidenceSummary, raw: TOKEN,
+      signal: { ...evidenceSummary.signal, raw: TOKEN },
+      nearbyAccess: { ...evidenceSummary.nearbyAccess, categories: [{ category: 'signin', count: 2, raw: TOKEN }] }
+    }
+  });
+  assertToolFailure(await submit(ctx));
+  assert.equal(ctx.transport.calls.length, 0);
+  const brief = await getBrief(ctx);
+  assert.match(brief.result.content[0].text, /submit_ishum_review/);
+  assert.deepEqual(JSON.parse(brief.result.content[1].text),
+    { ...BRIEF, reviewId: GRANT_ID, reviewReference: REVIEW_REFERENCE, evidenceSummary });
+  assert.equal(JSON.stringify(brief).includes(TOKEN), false);
+  assertToolFailure(await submit(ctx, { ...REVIEW, reviewId: OTHER_GRANT_ID }));
+  assert.equal(ctx.transport.calls.length, 1);
+  const result = await submit(ctx);
+  assert.deepEqual(JSON.parse(result.result.content[0].text), { submitted: true });
+  assert.equal(ctx.transport.calls.length, 2);
+  const { reviewId, ...expected } = REVIEW;
+  const path = reviewFile(ctx);
+  const contents = await readFile(path, 'utf8');
+  const receipt = JSON.parse(contents);
+  const { submittedAt, ...review } = receipt;
+  assert.ok(submittedAt <= Date.now() && submittedAt >= Date.now() - 10_000);
+  assert.deepEqual(review, { grantId: reviewId, ...expected });
+  assert.equal((await lstat(path)).mode & 0o777, 0o600);
+  assert.equal((await lstat(path)).nlink, 1);
+  assert.equal((await readdir(ctx.directory)).some((name) => name.endsWith('.tmp')), false);
+  assertToolFailure(await submit(ctx, { ...REVIEW, recommendation: 'unknown', nextAction: 'gather_evidence' }));
+  assert.equal(await readFile(path, 'utf8'), contents);
+});
+
+test('rejects free text, unknown codes, unperformed checks and inconsistent actions before network or write', async (t) => {
+  const ctx = await session(t);
+  await ctx.connect();
+  await writeReviewShare(ctx);
+  await getBrief(ctx);
+  for (const invalid of [
+    { ...REVIEW, explanation: TOKEN },
+    { ...REVIEW, reviewId: '../other' },
+    { ...REVIEW, check: { ...REVIEW.check, path: TOKEN } },
+    { ...REVIEW, check: { source: 'unavailable', result: 'pass' } },
+    { ...REVIEW, check: { source: 'app_logs', result: 'inconclusive' } },
+    { ...REVIEW, reasons: ['note with free text'] },
+    { ...REVIEW, reasons: ['known_test', 'known_test'] },
+    { ...REVIEW, reasons: [] },
+    { ...REVIEW, nextAction: 'review_abuse' }
+  ]) {
+    const response = await submit(ctx, invalid);
+    assert.equal(response.error.code, -32602);
+    assert.equal(JSON.stringify(response).includes(TOKEN), false);
+  }
+  assert.equal(ctx.transport.calls.length, 1);
+  await assert.rejects(lstat(reviewFile(ctx)), { code: 'ENOENT' });
+  const result = await submit(ctx, {
+    ...REVIEW, check: { source: 'unavailable', result: 'inconclusive' }, recommendation: 'unknown',
+    reasons: ['insufficient_evidence'], nextAction: 'gather_evidence'
+  });
+  assert.deepEqual(JSON.parse(result.result.content[0].text), { submitted: true });
+});
+
+test('requires observed facts for proxy reasons and keeps proxy-only intent inconclusive', async (t) => {
+  const ctx = await session(t);
+  await ctx.connect();
+  await writeReviewShare(ctx);
+  await getBrief(ctx);
+  const proxyReview = {
+    ...REVIEW, check: { source: 'proxy_logs', result: 'inconclusive' }, recommendation: 'unknown',
+    reasons: ['insufficient_evidence'], nextAction: 'gather_evidence'
+  };
+  assertToolFailure(await submit(ctx, proxyReview));
+  assert.equal(ctx.transport.calls.length, 1);
+  await writeReviewShare(ctx, {
+    evidenceSummary: {
+      nearbySuccesses: 0,
+      priorSameSource: { matches: 1, compared: 3 },
+      serverResponses: {
+        window: { startAt: 1700000000000, endAt: 1700000001000 },
+        statuses: [{ status: 404, count: 10 }]
+      }
+    }
+  });
+  await getBrief(ctx);
+  for (const recommendation of ['expected', 'abuse']) {
+    const response = await submit(ctx, { ...proxyReview, recommendation, nextAction: 'leave_unlabeled' });
+    assert.equal(response.error.code, -32602);
+  }
+  assertToolFailure(await submit(ctx, { ...proxyReview, reasons: ['nearby_success'] }));
+  assert.equal(ctx.transport.calls.length, 2);
+  const reasons = ['route_not_found', 'no_nearby_success', 'prior_source_match'];
+  const result = await submit(ctx, { ...proxyReview, reasons });
+  assert.deepEqual(JSON.parse(result.result.content[0].text), { submitted: true });
+  assert.deepEqual(JSON.parse(await readFile(reviewFile(ctx), 'utf8')).reasons, reasons);
+});
+
+test('requires a current read per session and prevents concurrent submissions for one grant', async (t) => {
+  const first = await session(t);
+  const second = await session(t, first.home);
+  await first.connect();
+  await second.connect();
+  await writeReviewShare(first);
+  await getBrief(first);
+  assertToolFailure(await submit(second));
+  assert.equal(second.transport.calls.length, 0);
+  await getBrief(second);
+  const submissions = await Promise.all([submit(first), submit(second)]);
+  assert.equal(submissions.filter((response) => response.result.isError === true).length, 1);
+  assert.equal(submissions.filter((response) =>
+    response.result.content[0].text === JSON.stringify({ submitted: true })).length, 1);
+  assert.equal((await lstat(reviewFile(first))).nlink, 1);
+});
+
+test('refuses replaced, expired, cloud-revoked and concurrently withdrawn shares', async (t) => {
+  const ctx = await session(t);
+  await ctx.connect();
+  await writeReviewShare(ctx);
+  await getBrief(ctx);
+  const staged = join(ctx.directory, 'replacement');
+  await writeShare(staged);
+  await rename(staged, ctx.share);
+  await writeReviewShare(ctx, { grantId: OTHER_GRANT_ID });
+  assertToolFailure(await submit(ctx));
+  await getBrief(ctx);
+  assertToolFailure(await submit(ctx));
+  assert.equal(ctx.transport.calls.length, 2);
+
+  const otherReview = { ...REVIEW, reviewId: OTHER_GRANT_ID };
+  ctx.transport.setAnswer({ ...replyBody(), statusCode: 401 });
+  assertToolFailure(await submit(ctx, otherReview));
+  assert.equal(ctx.transport.calls.length, 3);
+  ctx.transport.setAnswer({ ...replyBody(), beforeReply: () => rm(ctx.share) });
+  assertToolFailure(await submit(ctx, otherReview));
+  assert.equal(ctx.transport.calls.length, 4);
+  await assert.rejects(lstat(reviewFile(ctx)), { code: 'ENOENT' });
+  await assert.rejects(lstat(reviewFile(ctx, OTHER_GRANT_ID)), { code: 'ENOENT' });
+
+  const now = Date.now();
+  let time = now;
+  t.mock.method(Date, 'now', () => time);
+  ctx.transport.setAnswer(replyBody());
+  await writeReviewShare(ctx, { expiresAt: now + 1000 });
+  await getBrief(ctx);
+  time += 1000;
+  assertToolFailure(await submit(ctx));
+  assert.equal(ctx.transport.calls.length, 5);
+});
+
+test('rejects invalid sidecar paths and never overwrites a symbolic-link review destination', async (t) => {
+  const ctx = await session(t);
+  await ctx.connect();
+  const sidecar = await writeReviewShare(ctx);
+  const outside = join(ctx.home, 'elsewhere.json');
+  await rename(sidecar, outside);
+  await symlink(outside, sidecar);
+  const response = await getBrief(ctx);
+  assert.deepEqual(JSON.parse(response.result.content[1].text), BRIEF);
+  assertToolFailure(await submit(ctx));
+  await rm(sidecar);
+  await writeReviewShare(ctx);
+  await getBrief(ctx);
+  await symlink(outside, reviewFile(ctx));
+  const original = await readFile(outside, 'utf8');
+  assertToolFailure(await submit(ctx));
+  assert.ok((await lstat(reviewFile(ctx))).isSymbolicLink());
+  assert.equal(await readFile(outside, 'utf8'), original);
 });
 
 test('recovers after malformed and oversized stdio frames', async (t) => {
